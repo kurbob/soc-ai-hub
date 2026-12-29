@@ -1,0 +1,47 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+initial_admin.txt
+.hub_api_key
+
+# TLS certificates & private keys
+certs/
+*.pem
+*.key
+*.crt
+*.pfx
+*.p12
+
+# Local databases, backups & dumps
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.bak
+*.backup
+*.sql
+*.dump
+
+# Logs & collector diagnostic dumps
+*.log
+*.log.*
+edr_alert_*.json
+savepoint_*.txt
+savepoint_*.reset
+*.meta
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

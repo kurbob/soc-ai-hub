@@ -1,0 +1,139 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    container_name: soc-postgres
+    restart: unless-stopped
+    environment:
+      - POSTGRES_DB=${POSTGRES_DB:-soc_hub}
+      - POSTGRES_USER=${POSTGRES_USER:-soc_hub}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-change-me-pg-password}
+      - PGDATA=/var/lib/postgresql/data
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-soc_hub} -d ${POSTGRES_DB:-soc_hub}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - soc-net
+
+  proxy:
+    build: ./proxy
+    container_name: soc-proxy
+    restart: unless-stopped
+    depends_on:
+      - hub
+    ports:
+      - "${HTTPS_PORT:-8443}:443"
+      - "${HTTP_PORT:-8080}:80"
+    environment:
+      - HTTPS_PORT=${HTTPS_PORT:-8443}
+      - TLS_SAN=${TLS_SAN:-}
+    volumes:
+      - ./certs:/etc/nginx/certs
+    networks:
+      - soc-net
+
+  hub:
+    build: ./hub
+    container_name: soc-hub
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    expose:
+      - "8000"
+    environment:
+      - HUB_API_KEY=${HUB_API_KEY:-change-me-super-secret-key}
+      - ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
+      - DATABASE_URL=${DATABASE_URL:-}
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=${POSTGRES_DB:-soc_hub}
+      - POSTGRES_USER=${POSTGRES_USER:-soc_hub}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-change-me-pg-password}
+      - DATA_DIR=/app/data
+      - SHARED_DIR=/app/shared
+      - LM_STUDIO_URL=${LM_STUDIO_URL:-http://host.docker.internal:1234}
+      - LM_STUDIO_MODEL=${LM_STUDIO_MODEL:-}
+      - LM_MAX_CONTEXT_TOKENS=${LM_MAX_CONTEXT_TOKENS:-128000}
+      - LM_REQUEST_INTERVAL_SEC=${LM_REQUEST_INTERVAL_SEC:-0}
+      - LM_USE_SYSTEM_PROMPT=${LM_USE_SYSTEM_PROMPT:-True}
+      - TG_ENABLED=${TG_ENABLED:-False}
+      - TG_TOKEN=${TG_TOKEN:-}
+      - CHAT_ID=${CHAT_ID:-}
+    volumes:
+      - hub_data:/app/data
+      - shared_data:/app/shared
+    networks:
+      - soc-net
+
+  siem-collector:
+    build: ./siem-collector
+    container_name: soc-siem-collector
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      hub:
+        condition: service_started
+    environment:
+      - HUB_URL=http://hub:8000
+      - HUB_API_KEY=${HUB_API_KEY:-change-me-super-secret-key}
+      - DATABASE_URL=${DATABASE_URL:-}
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=${POSTGRES_DB:-soc_hub}
+      - POSTGRES_USER=${POSTGRES_USER:-soc_hub}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-change-me-pg-password}
+      - DATA_DIR=/app/data
+      - SHARED_DIR=/app/shared
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - siem_data:/app/data
+      - shared_data:/app/shared
+    networks:
+      - soc-net
+
+  edr-collector:
+    build: ./edr-collector
+    container_name: soc-edr-collector
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      hub:
+        condition: service_started
+    environment:
+      - HUB_URL=http://hub:8000
+      - HUB_API_KEY=${HUB_API_KEY:-change-me-super-secret-key}
+      - DATABASE_URL=${DATABASE_URL:-}
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=${POSTGRES_DB:-soc_hub}
+      - POSTGRES_USER=${POSTGRES_USER:-soc_hub}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-change-me-pg-password}
+      - DATA_DIR=/app/data
+      - SHARED_DIR=/app/shared
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - edr_data:/app/data
+      - shared_data:/app/shared
+    networks:
+      - soc-net
+
+volumes:
+  postgres_data:
+  hub_data:
+  siem_data:
+  edr_data:
+  shared_data:
+
+networks:
+  soc-net:
+    driver: bridge
