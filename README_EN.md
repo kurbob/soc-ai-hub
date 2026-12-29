@@ -6,36 +6,34 @@
 
 ## Core Capabilities
 
-1. **Multi-Source Alert Collection**
-   - `soc-siem-collector` polls MaxPatrol 10 incidents/events, persists savepoints, and enqueues work in PostgreSQL table `siem_tasks`.
-   - `soc-edr-collector` polls Kaspersky OSMP alerts/IOA events and enqueues work in PostgreSQL table `edr_tasks`.
-   - Both collectors use `FOR UPDATE SKIP LOCKED`, partial indexes, batch recovery for stale tasks, and periodic cleanup.
+1. **Multi-Source Alert Collection & Queues**
+   - Connect multiple **MaxPatrol 10 (SIEM)** and **Kaspersky OSMP / XDR (`GET /xdr/api/v1/alerts`)** servers with per-server polling intervals and extraction of related events, assets, and indicators.
+   - `soc-siem-collector` and `soc-edr-collector` enqueue work in PostgreSQL 18 tables `siem_tasks` and `edr_tasks` using `FOR UPDATE SKIP LOCKED`, partial indexes, batch stale-task recovery, and periodic cleanup.
+   - Start/stop polling modules and clear LLM queues directly from the Web UI without restarting containers.
 
-2. **Privacy-First Anonymization**
-   - Before sending alert payloads to an LLM, `soc-hub` replaces sensitive identifiers (hosts, usernames, IPs, domains, custom regex rules) with deterministic pseudonyms.
-   - Optional **Active Directory (LDAP/LDAPS)** synchronization imports users and computers for accurate pseudonymization.
-   - Advisory-lock protected (`pg_advisory_xact_lock`) allocation prevents pseudonym collisions across concurrent workers.
-   - Optional **fail-closed** mode blocks LLM calls if anonymization fails.
+2. **Privacy-First Anonymization & Active Directory Sync**
+   - **Active Directory (LDAP / LDAPS / StartTLS)** export imports **domains, user accounts, full names, workstations, servers, phone numbers**, and optionally **AD groups**, with `RootDSE` auto-discovery for `Base DN`, optional TLS cert verification, and scheduled or manual sync.
+   - **9 masking categories:** AD objects & custom dictionary, **IPv4/CIDR** (`198.18.0.0/15`, internal-only RFC1918/CGNAT or all IPv4), **MAC** (`02:00:00:xx:xx:xx`), **IPv6** (`2001:db8::/32`), **Windows SID** (preserving RID), **Email** (`user-XXXX@zone-XXXX.example`), **DOMAIN\\user** (`ntdom-XXXX\\user-XXXX`), **SPNs** (`HOST/...`, `MSSQLSvc/...` keeping service class & port), and **profile paths** (`C:\\Users\\<user>`, `/home/<user>`).
+   - Advisory-lock protected (`pg_advisory_xact_lock`) allocation, automatic **deanonymization** of LLM replies, custom replacement dictionary, exclusion list, dictionary viewer, **fail-closed** mode, **LLM Audit Inspector** (last 10–500 prompts with optional original comparison), and an interactive **Sandbox**.
 
-3. **LLM Analysis & Rate Limiting**
-   - Works with any OpenAI-compatible API endpoint: LM Studio, Ollama, vLLM, LocalAI, or cloud APIs.
-   - Configurable **context budget** (`LM_MAX_CONTEXT_TOKENS`) packs as many events as fit while reserving room for system prompt and model output.
-   - Shared **global LLM rate limit** (`LM_REQUEST_INTERVAL_SEC`, `0..600s`) coordinates SIEM and EDR collectors through PostgreSQL so combined traffic never exceeds provider limits.
+3. **LLM Analysis, Rate Limiting & Prompt Templates**
+   - Presets for **LM Studio**, **Ollama** (`/v1` & `/api/chat`), and **OpenAI-compatible APIs** (vLLM, OpenAI, OpenRouter, LiteLLM) with **Test & load models** discovery.
+   - Configurable worker threads (`1–16`), temperature (`0.0–2.0`), **context budget** (`LM_MAX_CONTEXT_TOKENS`) event packing, and a **shared global LLM rate limit** (`LM_REQUEST_INTERVAL_SEC`, `0..600s`) across SIEM and EDR via PostgreSQL.
+   - One-click **L3 SOC / DFIR** recommended system prompt templates (**RU / EN**) inside **Settings → LLM Settings**.
 
-4. **Verdict Engine & Analyst Workflow**
-   - Deterministic rules: pre-LLM exclusions, rule hints, and a configurable decision matrix.
-   - Interactive web UI with **RU / EN switcher** and **4 visual themes** (`SOC Pro`, `Classic`, `Techno Glass`, `Editorial`).
-   - One-click **TP / BTP / SUSPICIOUS / FP** classification, analyst notes, read/unread tracking, and retry requests.
+4. **Verdict Engine, Playbooks & Guardrails**
+   - Supports `TP`, **BTP (Benign True Positive)**, `SUSPICIOUS`, and `FP` with structured JSON output (`response_format=json_object` + automatic fallback).
+   - Guardrails: confidence thresholds, mandatory evidence check, block auto-FP/BTP when `events_count=0` (IOA alerts), and critical-pattern/asset protection lists.
+   - **Rule hints (Playbooks)**, **pre-LLM exclusions**, **1–5 analyst few-shot examples**, and a built-in **Decision Matrix Tester**.
 
-5. **Active Response (Network Isolation)**
-   - Trigger and release host network isolation in Kaspersky OSMP directly from the verdict card.
-   - Role-based access control (RBAC), configurable default timeout, and immutable isolation audit log.
+5. **Active Response (Network Isolation & RBAC)**
+   - Isolate and release hosts via Kaspersky OSMP (`netIsolateOn / netIsolateOff`) from verdict cards (asset cache + **live OSMP lookup**, including SIEM incidents) or via **manual host isolation**.
+   - Default timeout (`1h`–`24h`), per-role RBAC permissions, OSMP asset sync, and filterable isolation audit log with retention control.
 
-6. **Security & Operations**
-   - Nginx HTTPS reverse proxy with automatic self-signed SAN certificate generation (`TLS_SAN`).
-   - **TOTP 2FA** (QR enrollment) and **WebAuthn / Passkey** biometric login.
-   - Real-time notifications via **Telegram** and **ntfy**.
-   - Live WebSocket log viewer for `hub`, `siem-collector`, and `edr-collector`.
+6. **Security, Auth, Notifications & Operations**
+   - Nginx HTTPS-only reverse proxy (auto-generated SAN cert), idle session timeout, **TOTP 2FA**, **WebAuthn / Passkey** biometric login (`RP ID`, UV requirement, optional TOTP bypass), installable **PWA** (Desktop/Mobile modes), and auto-propagating **`HUB_API_KEY`** rotation.
+   - Real-time notifications via **Telegram** and **ntfy** (public or self-hosted, Access Token, Basic Auth, SSL verification, per-verdict filters, test send, extensible `hub/notifier.py`).
+   - Configurable retention and manual cleanup for verdicts, logs, and isolation audit logs; live WebSocket log viewer with search, level filter, and autoscroll; instant **RU / EN switcher** and **4 visual themes** (`SOC Pro`, `Classic`, `Techno Glass`, `Editorial`).
 
 ## Next Steps
 
