@@ -134,116 +134,132 @@ LINUX_HOME_RE = re.compile(
     r"(/home/)([a-zA-Z0-9._-]+)",
 )
 
-# v15.4-hotfix (инцидент prepare-таймаутов): класс «плотных» символов из
-# lookaround'ов старого словарного паттерна (?<![\wа-яА-ЯёЁ-]) ... (?![\wа-яА-ЯёЁ-])
+# v15.4-hotfix: класс «плотных» символов из lookaround'ов словарного паттерна
+# (?<![\wа-яА-ЯёЁ-]) ... (?![\wа-яА-ЯёЁ-])
 _TIGHT_RE = re.compile(r"[\wа-яА-ЯёЁ-]")
+_TIGHT_HEAD_RE = re.compile(r"[\wа-яА-ЯёЁ-]+")
 
 
 class _DictScanIndex:
-    """v15.4-hotfix: индекс fwd-словаря вместо гигантской альтернативы.
+    """Токен-индекс fwd-словаря O(tokens) вместо O(chars x len(lengths)).
 
-    Старый _compiled_dict_re = (?<!S)(k1|k2|...|kN)(?!S) с N=100K+ ключей
-    anon_mappings (каждый уникальный user/host/домен с v14) давал стоимость
-    finditer ~O(chars x N): на промптах 371K это scan_ms=12_699..83_849
-    (perf-логи прода) при таймауте коллектора на /verdict/prepare в 30s —
-    алерты сгорали в FAILED, осиротевшие CPU-потоки вешали event-loop хаба.
+    Ключи словаря разбиваются на три корзины по первому «плотному» токену
+    (последовательность символов из [\\wа-яА-ЯёЁ-]):
+      - single_keys: однотокенные ключи (95%+ словаря AD: user/host/server/
+        domain_netbios/group) — проверяются ОДНИМ hash-lookup за токен;
+      - multi_by_head: многотокенные ключи, начинающиеся с плотного токена
+        (FQDN, ФИО, e-mail, SPN) — проверяются только при совпадении первого
+        токена;
+      - special_by_first: ключи, начинающиеся с неплотного символа (+7..., (...).
 
-    Индекс строится за O(sum(len(k))) (память — лишь P2-множество 2-грамм
-    <=3844 записей + списки длин по первой букве) и сканирует текст за
-    O(candidates + matches x lengths_per_first_char) при любом размере N:
-      1. cand_re находит позиции-кандидаты (текст[i] — возможное начало ключа,
-         текст[i-1] не из S) — ровно позиции, где старый regex мог начать матч
-         (его lookbehind), на скорости C-движка sre;
-      2. P2-фильтр отсеивает позиции без ложноотрицательных: любой ключ длины
-         >=2 (reload_cache гарантирует len>=2) имеет свою 2-грамму в P2;
-      3. probe'ы длин от максимальной к минимальной через fwd.get(slice) +
-         проверка правой границы — точно воспроизводит выбор старого finditer:
-         в каждой позиции самый длинный ключ с валидным lookahead, матчи
-         непересекающиеся, обход слева направо (next_allowed гейтит позиции
-         внутри уже выбранного матча).
-    Регистр: скан по text.lower() (ключи fwd уже нижнего регистра); при
-    ненулевом сжатии lower() (редкие unicode-символы вроде U+0130) — fallback
-    на поштучный .lower() среза, чтобы span'ы всегда совпадали с text.
+    Семантика совпадает с (?<![\\wа-яА-ЯёЁ-])(k1|...|kN)(?![\\wа-яА-ЯёЁ-]):
+    обход слева направо, в каждой допустимой позиции выбирается самый длинный
+    совпавший ключ с валидными границами, матчи непересекающиеся.
     """
 
-    __slots__ = ("cand_re", "p2", "lengths_by_first")
+    __slots__ = ("single_keys", "multi_by_head", "special_by_first", "run_re")
 
     def __init__(self, keys):
-        first_chars = set()
-        p2 = set()
-        lbf: Dict[str, List[int]] = {}
+        single_keys = set()
+        multi_tmp: Dict[str, List[str]] = {}
+        special_tmp: Dict[str, List[str]] = {}
         for k in keys:
-            k = k.lower()
-            if len(k) < 2:
-                continue  # в fwd ключи >=2 (reload_cache), но защищаемся
-            first_chars.add(k[0])
-            p2.add(k[:2])
-            ls = lbf.get(k[0])
-            if ls is None:
-                lbf[k[0]] = [len(k)]
+            kl = k.lower()
+            if len(kl) < 2:
+                continue
+            m = _TIGHT_HEAD_RE.match(kl)
+            if m is None:
+                special_tmp.setdefault(kl[0], []).append(kl)
+            elif m.end() == len(kl):
+                single_keys.add(kl)
             else:
-                ls.append(len(k))
-        cls = "[" + "".join(re.escape(c) for c in sorted(first_chars)) + "]"
-        # lookbehind — тот же класс, что у старого паттерна; IGNORECASE —
-        # потому что old regex компилировался с re.IGNORECASE и matсhил
-        # вариант регистра текста (B@...) по(lower)ключу (b@...)
-        self.cand_re = re.compile(r"(?<![\wа-яА-ЯёЁ-])" + cls, re.IGNORECASE)
-        self.p2 = p2
-        self.lengths_by_first = {c: sorted(ls, reverse=True) for c, ls in lbf.items()}
+                multi_tmp.setdefault(m.group(0), []).append(kl)
+
+        self.single_keys = single_keys
+        self.multi_by_head = {
+            h: sorted(set(ls), key=len, reverse=True) for h, ls in multi_tmp.items()
+        }
+        self.special_by_first = {
+            c: sorted(set(ls), key=len, reverse=True) for c, ls in special_tmp.items()
+        }
+        if self.special_by_first:
+            sp_chars = "".join(re.escape(c) for c in sorted(self.special_by_first.keys()))
+            self.run_re = re.compile(r"[\wа-яА-ЯёЁ-]+|[" + sp_chars + r"]", re.IGNORECASE)
+        else:
+            self.run_re = _TIGHT_HEAD_RE
 
 
 def _iter_dict_matches(text: str, index: _DictScanIndex, fwd: Dict[str, Any]):
-    """Генератор (st, en, matched_str) — ровно как finditer старого
-    _compiled_dict_re: слева направо, в позиции самый длинный ключ fwd с
-    валидными границами, матчи непересекающиеся. matched_str — срез text
-    (исходный регистр), как m.group(0).
-
-    Реализация: pre-scan — один проход cand_re.finditer(text) собирает
-    позиции кандидатов в список (без lookbehind-проблем возобновления),
-    затем итерация по списку с гейтом непересечения last_end. Семантика
-    sre: при неудачном матче continuing-search идёт со следующей позиции
-    (pos = i+1), т.е. lookbehind старый regex на ПРОПУСК позиции влиять
-    не может — cand_re (тот же lookbehind) даёт ровно тот же superset
-    кандидатов, а гейты пересечения/границ проверяются в Python."""
+    """Генератор (st, en, matched_str) за один C-проход токенизации."""
     n = len(text)
     tl = text.lower()
     use_tl = len(tl) == n  # str.lower() не всегда 1:1 по длине (U+0130 и т.п.)
-    lbf = index.lengths_by_first
-    p2 = index.p2
+    scan_src = tl if use_tl else text
+    single_keys = index.single_keys
+    multi_by_head = index.multi_by_head
+    special_by_first = index.special_by_first
+    has_special = bool(special_by_first)
+    tight_match = _TIGHT_RE.match
 
-    # pre-scan позиций кандидатов (O(n) один раз на текст)
-    cand_positions = [m.start() for m in index.cand_re.finditer(text)]
+    last_end = -1
+    prev_tight_end = -1
+    for m in index.run_re.finditer(scan_src):
+        st, en = m.span()
+        if st < last_end:
+            continue
+        if has_special and en - st == 1:
+            c0 = scan_src[st] if use_tl else scan_src[st].lower()
+            candidates = special_by_first.get(c0)
+            if candidates is not None:
+                if st == prev_tight_end:
+                    continue
+                for cand in candidates:
+                    lc = len(cand)
+                    if n - st < lc:
+                        continue
+                    en2 = st + lc
+                    if en2 < n and tight_match(scan_src[en2]):
+                        continue
+                    if use_tl:
+                        if not tl.startswith(cand, st):
+                            continue
+                    elif text[st:en2].lower() != cand:
+                        continue
+                    if cand in fwd:
+                        yield (st, en2, text[st:en2])
+                        last_end = en2
+                        break
+                continue
 
-    last_end = -1  # конец последнего принятого матча (гейт непересечения)
-    ci = 0
-    nc = len(cand_positions)
-    while ci < nc:
-        i = cand_positions[ci]
-        ci += 1
-        if i < last_end:
-            continue  # позиция внутри принятого матча
-        if i >= n:
-            break
-        c = tl[i] if use_tl else text[i].lower()
-        lengths = lbf.get(c)
-        if lengths is None:
-            continue
-        two = tl[i:i + 2] if use_tl else text[i:i + 2].lower()
-        if two not in p2:
-            continue
-        for L in lengths:
-            if n - i < L:
+        prev_tight_end = en
+        tok = scan_src[st:en] if use_tl else scan_src[st:en].lower()
+
+        multi = multi_by_head.get(tok)
+        if multi is not None:
+            matched = False
+            for cand in multi:
+                lc = len(cand)
+                if n - st < lc:
+                    continue
+                en2 = st + lc
+                if en2 < n and tight_match(scan_src[en2]):
+                    continue
+                if use_tl:
+                    if not tl.startswith(cand, st):
+                        continue
+                elif text[st:en2].lower() != cand:
+                    continue
+                if cand in fwd:
+                    yield (st, en2, text[st:en2])
+                    last_end = en2
+                    matched = True
+                    break
+            if matched:
                 continue
-            piece = tl[i:i + L] if use_tl else text[i:i + L].lower()
-            entry = fwd.get(piece)
-            if entry is None:
-                continue
-            en = i + L
-            if en < n and _TIGHT_RE.match(tl[en] if use_tl else text[en]):
-                continue  # правая граница невалидна — пробуем ключ короче
-            yield (i, en, text[i:en])
+
+        if tok in single_keys and tok in fwd:
+            yield (st, en, text[st:en])
             last_end = en
-            break
 
 
 def _parse_bool(val: Any) -> bool:
@@ -423,12 +439,43 @@ class AnonymizerEngine:
             self._rev_dirty = True
             self._cache_loaded = True
 
-    def _next_seq_in_conn(self, conn, category: str) -> int:
+    def _alloc_seq_range_in_conn(self, conn, category: str, count: int) -> int:
+        """O(1) резервирование диапазона [start, start + count) через anon_counters.
+
+        Вызывается под pg_advisory_xact_lock(ANON_MAPPING_ADVISORY_LOCK_KEY).
+        При первом обращении к категории инициализируется из COUNT(*)+1 один раз.
+        """
+        if count <= 0:
+            return 1
         row = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM anon_mappings WHERE category = %s",
+            "SELECT next_seq FROM anon_counters WHERE category = %s FOR UPDATE",
             (category,),
         ).fetchone()
-        return int(row["cnt"]) + 1
+        if row is None:
+            cnt_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM anon_mappings WHERE category = %s",
+                (category,),
+            ).fetchone()
+            start = int(cnt_row["cnt"]) + 1
+            conn.execute(
+                """
+                INSERT INTO anon_counters (category, next_seq)
+                VALUES (%s, %s)
+                ON CONFLICT (category) DO UPDATE
+                    SET next_seq = GREATEST(anon_counters.next_seq, EXCLUDED.next_seq)
+                """,
+                (category, start + count),
+            )
+            return start
+        start = int(row["next_seq"])
+        conn.execute(
+            "UPDATE anon_counters SET next_seq = %s WHERE category = %s",
+            (start + count, category),
+        )
+        return start
+
+    def _next_seq_in_conn(self, conn, category: str) -> int:
+        return self._alloc_seq_range_in_conn(conn, category, 1)
 
     def _format_pseudonym(self, prefix: str, seq: int) -> str:
         if prefix == "zone":
@@ -733,13 +780,14 @@ class AnonymizerEngine:
         if not to_create:
             return
 
-        cats = list({p[0] for p in to_create})
-        cnt_rows = conn.execute(
-            "SELECT category, COUNT(*) AS cnt FROM anon_mappings "
-            "WHERE category = ANY(%s) GROUP BY category",
-            (cats,),
-        ).fetchall()
-        seq_by_cat: Dict[str, int] = {r["category"]: int(r["cnt"]) + 1 for r in cnt_rows}
+        # O(1) выделение базовых seq через anon_counters вместо полного COUNT(*)
+        needed_by_cat: Dict[str, int] = {}
+        for cat, _norm, _disp, _pref in to_create:
+            needed_by_cat[cat] = needed_by_cat.get(cat, 0) + 1
+        seq_by_cat: Dict[str, int] = {
+            cat: self._alloc_seq_range_in_conn(conn, cat, cnt)
+            for cat, cnt in needed_by_cat.items()
+        }
 
         assigned: List[Tuple[str, str, str, str]] = []
         for cat, norm, disp, pref in to_create:
@@ -810,6 +858,112 @@ class AnonymizerEngine:
                     rev_updates[w.lower()] = disp_by_key[k]
                 else:
                     mapping_cache[k] = missing_sentinel
+
+    def _batch_resolve_ipv4(
+        self,
+        conn,
+        ip_list: List[str],
+        ipv4_cache: Dict[str, str],
+        rev_updates: Dict[str, str],
+        now: str,
+        chunk_size: int = 1000,
+    ) -> None:
+        """Пакетный резолв IPv4-адресов и их подсетей /24 в PostgreSQL."""
+        uniq_ips = list(dict.fromkeys(ip_list))
+        if not uniq_ips:
+            return
+        # 1. Быстрый батч-SELECT уже существующих ipv4 (без advisory lock)
+        existing_ips = self._select_existing_mappings(
+            conn, [("ipv4", ip) for ip in uniq_ips], chunk_size=chunk_size
+        )
+        for (_, ip), fake_ip in existing_ips.items():
+            ipv4_cache[ip] = fake_ip
+            rev_updates[fake_ip.lower()] = ip
+
+        missing_ips = [ip for ip in uniq_ips if ip not in ipv4_cache]
+        if not missing_ips:
+            return
+
+        # 2. Батч-SELECT существующих подсетей /24 для оставшихся IP
+        prefixes_by_ip = {ip: ".".join(ip.split(".")[:3]) for ip in missing_ips}
+        uniq_prefixes = list(dict.fromkeys(prefixes_by_ip.values()))
+        sub_map: Dict[str, str] = {}
+        existing_subs = self._select_existing_mappings(
+            conn, [("subnet24", pfx) for pfx in uniq_prefixes], chunk_size=chunk_size
+        )
+        for (_, pfx), fake_pfx in existing_subs.items():
+            sub_map[pfx] = fake_pfx
+
+        missing_subs = [pfx for pfx in uniq_prefixes if pfx not in sub_map]
+        if missing_subs:
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(%s)",
+                (db.ANON_MAPPING_ADVISORY_LOCK_KEY,),
+            )
+            recheck_subs = self._select_existing_mappings(
+                conn, [("subnet24", pfx) for pfx in missing_subs], chunk_size=chunk_size
+            )
+            for (_, pfx), fake_pfx in recheck_subs.items():
+                sub_map[pfx] = fake_pfx
+            missing_subs = [pfx for pfx in missing_subs if pfx not in sub_map]
+            if missing_subs:
+                start = self._alloc_seq_range_in_conn(conn, "subnet24", len(missing_subs))
+                sub_rows: List[Tuple[str, str, str, str]] = []
+                for idx, pfx in enumerate(missing_subs):
+                    seq = start + idx
+                    second_octet = 18 + ((seq // 256) % 2)
+                    third_octet = seq % 256
+                    fake_pfx = f"198.{second_octet}.{third_octet}"
+                    sub_rows.append((pfx, f"{pfx}.0/24", fake_pfx, now))
+                for i in range(0, len(sub_rows), chunk_size):
+                    chunk = sub_rows[i : i + chunk_size]
+                    values_sql = ",".join("('subnet24', %s, %s, %s, 'ALGO', %s)" for _ in chunk)
+                    params = [x for row in chunk for x in row]
+                    ret = conn.execute(
+                        f"""
+                        INSERT INTO anon_mappings
+                            (category, original_norm, original_display, pseudonym, source_info, created_at)
+                        VALUES {values_sql}
+                        ON CONFLICT (category, original_norm) DO NOTHING
+                        RETURNING original_norm, pseudonym
+                        """,
+                        params,
+                    ).fetchall()
+                    for r in ret:
+                        sub_map[r["original_norm"]] = r["pseudonym"]
+                still_missing = [pfx for pfx in missing_subs if pfx not in sub_map]
+                if still_missing:
+                    winners = self._select_existing_mappings(
+                        conn, [("subnet24", pfx) for pfx in still_missing], chunk_size=chunk_size
+                    )
+                    for (_, pfx), fake_pfx in winners.items():
+                        sub_map[pfx] = fake_pfx
+
+        # 3. Пакетная вставка новых ipv4
+        new_ip_rows: List[Tuple[str, str, str, str]] = []
+        for ip in missing_ips:
+            pfx = prefixes_by_ip[ip]
+            fake_pfx = sub_map.get(pfx)
+            if not fake_pfx:
+                continue
+            last_octet = int(ip.split(".")[3])
+            fake_ip = f"{fake_pfx}.{last_octet}"
+            ipv4_cache[ip] = fake_ip
+            rev_updates[fake_ip.lower()] = ip
+            new_ip_rows.append((ip, ip, fake_ip, now))
+        for i in range(0, len(new_ip_rows), chunk_size):
+            chunk = new_ip_rows[i : i + chunk_size]
+            values_sql = ",".join("('ipv4', %s, %s, %s, 'ALGO', %s)" for _ in chunk)
+            params = [x for row in chunk for x in row]
+            conn.execute(
+                f"""
+                INSERT INTO anon_mappings
+                    (category, original_norm, original_display, pseudonym, source_info, created_at)
+                VALUES {values_sql}
+                ON CONFLICT (category, original_norm) DO NOTHING
+                """,
+                params,
+            )
 
     def anonymize_text(
         self,
@@ -917,6 +1071,10 @@ class AnonymizerEngine:
         mapping_cache: Dict[Tuple[str, str], Any] = {}
         pending: List[Tuple[str, str, str, str]] = []
         pending_set: set = set()
+        pending_ipv4: List[str] = []
+        pending_ipv4_set: set = set()
+        ipv4_cache: Dict[str, str] = {}
+        fam_ms: Dict[str, float] = {}
 
         def _can_batch(category: str, norm: str) -> bool:
             # v15.4 (F2-fix): может ли ключ идти в батч Фазы B.
@@ -949,6 +1107,7 @@ class AnonymizerEngine:
 
         # --- Сем. 1: SID (резолв псевдонима отложен в DB-фазу) ---
         if mask_sid:
+            _tf = time.monotonic()
             for m in SID_RE.finditer(text):
                 st, en = m.span()
                 if overlaps(st, en):
@@ -973,9 +1132,11 @@ class AnonymizerEngine:
                     return fake_sid
 
                 tasks.append(((st, en, orig_full, "sid"), resolver))
+            fam_ms["sid"] = (time.monotonic() - _tf) * 1000.0
 
-        # --- Сем. 2: IPv4 / IPv4-CIDR ---
+        # --- Сем. 2: IPv4 / IPv4-CIDR (батч в Фазе B) ---
         if mask_ip:
+            _tf = time.monotonic()
             for m in IPV4_CIDR_RE.finditer(text):
                 st, en = m.span()
                 if overlaps(st, en):
@@ -986,19 +1147,32 @@ class AnonymizerEngine:
                     continue
                 add_accepted(st, en)
                 orig_full = m.group(0)
+                if ip_part not in pending_ipv4_set:
+                    pending_ipv4_set.add(ip_part)
+                    pending_ipv4.append(ip_part)
 
                 def resolver(conn, ip_part=ip_part, cidr_part=cidr_part):
                     key = ("__ipv4map__", ip_part, cidr_part or "")
                     fake = memo.get(key)
                     if fake is None:
-                        fake = self._map_ipv4_with_subnet(conn, ip_part, cidr_part, collect_rev=rev_updates)
+                        cached_ip = ipv4_cache.get(ip_part)
+                        if cached_ip is not None:
+                            if cidr_part is not None:
+                                fake = f"{cached_ip}/{cidr_part}"
+                                rev_updates[fake.lower()] = f"{ip_part}/{cidr_part}"
+                            else:
+                                fake = cached_ip
+                        else:
+                            fake = self._map_ipv4_with_subnet(conn, ip_part, cidr_part, collect_rev=rev_updates)
                         memo[key] = fake
                     return fake
 
                 tasks.append(((st, en, orig_full, "ipv4"), resolver))
+            fam_ms["ipv4"] = (time.monotonic() - _tf) * 1000.0
 
         # --- Сем. 3: IPv6 ---
         if mask_ipv6:
+            _tf = time.monotonic()
             for m in IPV6_RE.finditer(text):
                 st, en = m.span()
                 if overlaps(st, en):
@@ -1027,9 +1201,11 @@ class AnonymizerEngine:
                     return resolve_mapping(conn, "ipv6", norm_v6, raw_v6, "ipv6")
 
                 tasks.append(((st, en, raw_v6, "ipv6"), resolver))
+            fam_ms["ipv6"] = (time.monotonic() - _tf) * 1000.0
 
         # --- Сем. 4: MAC ---
         if mask_mac:
+            _tf = time.monotonic()
             for m in MAC_RE.finditer(text):
                 st, en = m.span()
                 if overlaps(st, en):
@@ -1052,9 +1228,11 @@ class AnonymizerEngine:
                     return resolve_mapping(conn, "mac", norm_mac, raw_mac, "mac")
 
                 tasks.append(((st, en, raw_mac, "mac"), resolver))
+            fam_ms["mac"] = (time.monotonic() - _tf) * 1000.0
 
         # --- Сем. 5: e-mail (обе части в кэше —span'ом сразу, без DB) ---
         if mask_email:
+            _tf = time.monotonic()
             for m in EMAIL_RE.finditer(text):
                 st, en = m.span()
                 if overlaps(st, en):
@@ -1094,9 +1272,11 @@ class AnonymizerEngine:
                     return fake_mail
 
                 tasks.append(((st, en, full_mail, "email"), resolver))
+            fam_ms["email"] = (time.monotonic() - _tf) * 1000.0
 
         # --- Сем. 6: SPN (service/host[:port][/realm]) ---
         if mask_spn:
+            _tf = time.monotonic()
             for m in SPN_RE.finditer(text):
                 st, en = m.span()
                 if overlaps(st, en):
@@ -1149,9 +1329,11 @@ class AnonymizerEngine:
                     return fake_spn
 
                 tasks.append(((st, en, orig_full, "spn"), resolver))
+            fam_ms["spn"] = (time.monotonic() - _tf) * 1000.0
 
         # --- Сем. 7: DOMAIN\user ---
         if mask_dom_user:
+            _tf = time.monotonic()
             for m in DOMAIN_USER_RE.finditer(text):
                 st, en = m.span()
                 if overlaps(st, en):
@@ -1203,9 +1385,11 @@ class AnonymizerEngine:
                     return fake_pair
 
                 tasks.append(((st, en, orig_full, "domain_user"), resolver))
+            fam_ms["dom_user"] = (time.monotonic() - _tf) * 1000.0
 
         # --- Сем. 8: имена пользователей в профилях/путях (C:\Users\..., /home/...) ---
         if mask_paths:
+            _tf = time.monotonic()
             for rx in (WIN_PROFILE_RE, LINUX_HOME_RE):
                 for m in rx.finditer(text):
                     st, en = m.span(2)
@@ -1230,11 +1414,11 @@ class AnonymizerEngine:
                         return resolve_mapping(conn, "user", uname.lower(), uname, "user")
 
                     tasks.append(((st, en, uname, "path_user"), resolver))
+            fam_ms["paths"] = (time.monotonic() - _tf) * 1000.0
 
         # --- Сем. 9: AD-словарь (чистый lookup в fwd-кэше, без DB) ---
-        # v15.4-hotfix: линейный _DictScanIndex вместо finditer по гигантской
-        # альтернативе O(chars x keys) — см. докстринг _DictScanIndex.
         if mask_ad and dict_matcher is not None:
+            _tf = time.monotonic()
             for st, en, matched_str in _iter_dict_matches(text, dict_matcher, fwd):
                 if overlaps(st, en):
                     continue
@@ -1244,16 +1428,21 @@ class AnonymizerEngine:
                 _, pseudo, cat = entry
                 spans.append((st, en, matched_str, pseudo, cat))
                 add_accepted(st, en)
+            fam_ms["dict"] = (time.monotonic() - _tf) * 1000.0
 
         t_scan_done = time.monotonic()
 
         # Фаза B — пакетный резолв маппингов в PostgreSQL ВНЕ self._lock
         if tasks:
             with db.get_conn() as conn:
+                now = datetime.datetime.now(datetime.timezone.utc).isoformat()
                 if pending:
-                    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
                     self._batch_resolve_pending(
                         conn, pending, mapping_cache, rev_updates, now, _MISSING
+                    )
+                if pending_ipv4:
+                    self._batch_resolve_ipv4(
+                        conn, pending_ipv4, ipv4_cache, rev_updates, now
                     )
                 for meta, resolver in tasks:
                     pseudo = resolver(conn)
@@ -1277,7 +1466,11 @@ class AnonymizerEngine:
             )
             args = (len(text), len(spans), len(tasks), scan_ms, db_ms, build_ms, total_ms)
             if total_ms >= 1000 or len(text) >= 50000:
-                logger.info(msg, *args)
+                if scan_ms >= 1000 and fam_ms:
+                    breakdown = " ".join(f"{k}={v:.0f}" for k, v in sorted(fam_ms.items(), key=lambda x: -x[1]))
+                    logger.info(msg + " | scan_breakdown_ms: %s", *args, breakdown)
+                else:
+                    logger.info(msg, *args)
             else:
                 logger.debug(msg, *args)
 
@@ -1582,6 +1775,7 @@ class AnonymizerEngine:
                 conn.execute("DELETE FROM anon_mappings WHERE source_info = %s", (source_filter,))
             else:
                 conn.execute("DELETE FROM anon_mappings")
+            conn.execute("DELETE FROM anon_counters")
         self.reload_cache()
 
     def _connect_ad(self, cfg: Dict[str, Any]):

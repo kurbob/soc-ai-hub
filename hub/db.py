@@ -322,6 +322,12 @@ SCHEMA_STATEMENTS = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS anon_counters (
+        category TEXT PRIMARY KEY,
+        next_seq BIGINT NOT NULL DEFAULT 1
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS anon_custom_rules (
         id SERIAL PRIMARY KEY,
         original_text TEXT NOT NULL UNIQUE,
@@ -489,7 +495,7 @@ VERDICT_INDEX_STATEMENTS = (
 
 
 def init_schema() -> None:
-    """Создаёт все 20 таблиц и базовые индексы (быстрая операция)."""
+    """Создаёт все 21 таблицу (включая anon_counters) и базовые индексы."""
     with get_conn() as conn:
         for stmt in SCHEMA_STATEMENTS:
             conn.execute(stmt)
